@@ -1,0 +1,25 @@
+
+RISKSHIELD AI
+DAY 1 DATA ANALYSIS REPORT
+========================================
+
+Total transactions:
+10000
+
+Fraudulent transactions:
+643
+
+Legitimate transactions:
+9357
+
+Fraud rate:
+6.43%
+
+Average transaction amount:
+79.80
+
+Maximum transaction amount:
+530.70
+
+Minimum transaction amount:
+2.01

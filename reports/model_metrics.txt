@@ -1,0 +1,11 @@
+RISKSHIELD AI - MODEL EVALUATION
+==================================================
+
+Accuracy : 0.9360
+Precision: 0.5111
+Recall   : 0.1783
+F1 Score : 0.2644
+
+Confusion Matrix:
+[[1849   22]
+ [ 106   23]]
