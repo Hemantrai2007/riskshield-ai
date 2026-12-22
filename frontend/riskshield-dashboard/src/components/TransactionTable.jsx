@@ -1,282 +1,121 @@
-import { useMemo, useState } from "react";
-import {
-    Search,
-    Filter,
-} from "lucide-react";
-
 const TransactionTable = ({
     transactions = [],
 }) => {
 
-    const [search, setSearch] =
-        useState("");
+    if (transactions.length === 0) {
 
-    const [filter, setFilter] =
-        useState("ALL");
+        return (
+            <div className="empty-state">
+                No matching transactions found.
+            </div>
+        );
 
-
-    const filteredTransactions =
-        useMemo(() => {
-
-            return transactions.filter(
-                (transaction) => {
-
-                    const text =
-                        `${transaction.transaction_id || ""}
-                        ${transaction.amount || ""}
-                        ${transaction.risk_level || ""}
-                        ${transaction.recommendation || ""}`
-                            .toLowerCase();
-
-                    const matchesSearch =
-                        text.includes(
-                            search.toLowerCase()
-                        );
-
-                    const matchesFilter =
-                        filter === "ALL" ||
-                        transaction.risk_level === filter;
-
-                    return (
-                        matchesSearch &&
-                        matchesFilter
-                    );
-                }
-            );
-
-        }, [transactions, search, filter]);
-
+    }
 
     return (
-        <div>
 
-            <div className="table-controls">
+        <div className="table-wrapper">
 
-                <div className="search-box">
+            <table>
 
-                    <Search size={17} />
+                <thead>
 
-                    <input
-                        type="text"
-                        placeholder="Search transactions..."
-                        value={search}
-                        onChange={(e) =>
-                            setSearch(e.target.value)
-                        }
-                    />
+                    <tr>
+                        <th>Transaction</th>
+                        <th>Date</th>
+                        <th>Amount</th>
+                        <th>Risk Score</th>
+                        <th>Risk Level</th>
+                        <th>Recommendation</th>
+                        <th>Risk Reason</th>
+                    </tr>
 
-                </div>
+                </thead>
 
+                <tbody>
 
-                <div className="filter-box">
+                    {transactions.map((transaction, index) => {
 
-                    <Filter size={17} />
+                        const score = Math.min(
+                            Number(transaction.risk_score || 0),
+                            100
+                        );
 
-                    <select
-                        value={filter}
-                        onChange={(e) =>
-                            setFilter(e.target.value)
-                        }
-                    >
+                        return (
 
-                        <option value="ALL">
-                            All Risk Levels
-                        </option>
+                            <tr key={transaction.transaction_id || index}>
 
-                        <option value="HIGH">
-                            High Risk
-                        </option>
+                                <td>
+                                    <strong>#{transaction.transaction_id}</strong>
+                                    {transaction.user_id && (
+                                        <span className="sub-cell">
+                                            {transaction.user_id}
+                                        </span>
+                                    )}
+                                </td>
 
-                        <option value="MEDIUM">
-                            Medium Risk
-                        </option>
+                                <td className="nowrap">
+                                    {transaction.timestamp
+                                        ? String(transaction.timestamp).slice(0, 10)
+                                        : "—"}
+                                </td>
 
-                        <option value="LOW">
-                            Low Risk
-                        </option>
+                                <td>
+                                    ₹
+                                    {Number(transaction.amount || 0).toLocaleString(
+                                        "en-IN",
+                                        { minimumFractionDigits: 2 }
+                                    )}
+                                </td>
 
-                    </select>
+                                <td>
+                                    <div className="score">
+                                        <strong>{score.toFixed(1)}</strong>
+                                        <div className="score-bar">
+                                            <div style={{ width: `${score}%` }}></div>
+                                        </div>
+                                    </div>
+                                </td>
 
-                </div>
+                                <td>
+                                    <span
+                                        className={`risk-badge ${(
+                                            transaction.risk_level || "HIGH"
+                                        ).toLowerCase()}`}
+                                    >
+                                        {transaction.risk_level || "HIGH"}
+                                    </span>
+                                </td>
 
-            </div>
+                                <td>
+                                    <span
+                                        className={`recommendation ${
+                                            (transaction.recommendation || "")
+                                                .toLowerCase()
+                                        }`}
+                                    >
+                                        {transaction.recommendation || "MANUAL_REVIEW"}
+                                    </span>
+                                </td>
 
-
-            {filteredTransactions.length === 0 ? (
-
-                <div className="empty-state">
-
-                    No matching transactions found.
-
-                </div>
-
-            ) : (
-
-                <div className="table-wrapper">
-
-                    <table>
-
-                        <thead>
-
-                            <tr>
-
-                                <th>
-                                    Transaction
-                                </th>
-
-                                <th>
-                                    Amount
-                                </th>
-
-                                <th>
-                                    Risk Score
-                                </th>
-
-                                <th>
-                                    Risk Level
-                                </th>
-
-                                <th>
-                                    Recommendation
-                                </th>
-
-                                <th>
-                                    Risk Reason
-                                </th>
+                                <td className="reason">
+                                    {transaction.risk_reasons || "Risk indicators detected"}
+                                </td>
 
                             </tr>
 
-                        </thead>
+                        );
 
+                    })}
 
-                        <tbody>
+                </tbody>
 
-                            {filteredTransactions.map(
-                                (transaction, index) => (
-
-                                    <tr
-                                        key={
-                                            transaction.transaction_id ||
-                                            index
-                                        }
-                                    >
-
-                                        <td>
-
-                                            <strong>
-                                                #
-                                                {
-                                                    transaction.transaction_id
-                                                }
-                                            </strong>
-
-                                        </td>
-
-
-                                        <td>
-
-                                            ₹
-                                            {Number(
-                                                transaction.amount || 0
-                                            ).toLocaleString(
-                                                "en-IN",
-                                                {
-                                                    minimumFractionDigits: 2,
-                                                }
-                                            )}
-
-                                        </td>
-
-
-                                        <td>
-
-                                            <div className="score">
-
-                                                <strong>
-                                                    {Number(
-                                                        transaction.risk_score || 0
-                                                    ).toFixed(1)}
-                                                </strong>
-
-                                                <div className="score-bar">
-
-                                                    <div
-                                                        style={{
-                                                            width: `${Math.min(
-                                                                Number(
-                                                                    transaction.risk_score || 0
-                                                                ),
-                                                                100
-                                                            )}%`,
-                                                        }}
-                                                    ></div>
-
-                                                </div>
-
-                                            </div>
-
-                                        </td>
-
-
-                                        <td>
-
-                                            <span
-                                                className={`risk-badge ${
-                                                    (
-                                                        transaction.risk_level ||
-                                                        "HIGH"
-                                                    ).toLowerCase()
-                                                }`}
-                                            >
-
-                                                {
-                                                    transaction.risk_level ||
-                                                    "HIGH"
-                                                }
-
-                                            </span>
-
-                                        </td>
-
-
-                                        <td>
-
-                                            <span className="recommendation">
-
-                                                {
-                                                    transaction.recommendation ||
-                                                    "MANUAL_REVIEW"
-                                                }
-
-                                            </span>
-
-                                        </td>
-
-
-                                        <td className="reason">
-
-                                            {
-                                                transaction.risk_reasons ||
-                                                "Risk indicators detected"
-                                            }
-
-                                        </td>
-
-                                    </tr>
-
-                                )
-                            )}
-
-                        </tbody>
-
-                    </table>
-
-                </div>
-
-            )}
+            </table>
 
         </div>
+
     );
+
 };
 
 export default TransactionTable;

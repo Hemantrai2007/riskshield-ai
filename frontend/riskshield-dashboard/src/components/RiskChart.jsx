@@ -1,6 +1,7 @@
 import {
     BarChart,
     Bar,
+    Cell,
     XAxis,
     YAxis,
     CartesianGrid,
@@ -14,14 +15,17 @@ const RiskChart = ({ data }) => {
         {
             name: "Low",
             transactions: Number(data?.LOW || 0),
+            color: "#12b76a",
         },
         {
             name: "Medium",
             transactions: Number(data?.MEDIUM || 0),
+            color: "#f79009",
         },
         {
             name: "High",
             transactions: Number(data?.HIGH || 0),
+            color: "#d92d20",
         },
     ];
 
@@ -62,7 +66,11 @@ const RiskChart = ({ data }) => {
                     <Bar
                         dataKey="transactions"
                         radius={[8, 8, 0, 0]}
-                    />
+                    >
+                        {chartData.map((entry) => (
+                            <Cell key={entry.name} fill={entry.color} />
+                        ))}
+                    </Bar>
 
                 </BarChart>
 

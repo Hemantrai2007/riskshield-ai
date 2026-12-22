@@ -1,4 +1,6 @@
+import os
 import sys
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -7,7 +9,7 @@ import pandas as pd
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 # ============================================================
@@ -29,8 +31,19 @@ sys.path.append(
 
 from config import (
     MODEL_PATH,
-    PROCESSED_DATA_PATH,
     REPORT_DIR
+)
+
+
+RISK_REPORT_PATH = REPORT_DIR / "risk_analysis.csv"
+
+RISK_LEVELS = ("LOW", "MEDIUM", "HIGH")
+
+SORT_COLUMNS = (
+    "risk_score",
+    "amount",
+    "timestamp",
+    "transaction_id"
 )
 
 
@@ -44,7 +57,7 @@ app = FastAPI(
         "AI-powered transaction risk analysis and "
         "fraud detection API."
     ),
-    version="1.0.0"
+    version="2.0.0"
 )
 
 
@@ -52,15 +65,27 @@ app = FastAPI(
 # CORS
 # ============================================================
 
+DEFAULT_ORIGINS = (
+    "http://localhost:5173,"
+    "http://127.0.0.1:5173,"
+    "http://localhost:4173,"
+    "http://127.0.0.1:4173"
+)
+
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ORIGINS",
+        DEFAULT_ORIGINS
+    ).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-
-    allow_origins=["*"],
-
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-
     allow_methods=["*"],
-
     allow_headers=["*"],
 )
 
@@ -69,51 +94,103 @@ app.add_middleware(
 # LOAD MODEL
 # ============================================================
 
-try:
+def load_model():
 
-    model = joblib.load(
-        MODEL_PATH
-    )
+    global model
 
-    MODEL_LOADED = True
+    try:
 
-except Exception as error:
+        model = joblib.load(
+            MODEL_PATH
+        )
 
-    print(
-        f"Model loading error: {error}"
-    )
+    except Exception as error:
 
-    model = None
+        print(
+            f"Model loading error: {error}"
+        )
 
-    MODEL_LOADED = False
+        model = None
+
+
+model = None
+
+load_model()
 
 
 # ============================================================
-# LOAD DATA
+# DATA (reloaded automatically when the CSV changes)
 # ============================================================
 
-try:
+_data_lock = threading.Lock()
 
-    RISK_REPORT_PATH = (
-        REPORT_DIR /
-        "risk_analysis.csv"
+_data_cache = {
+    "mtime": None,
+    "df": pd.DataFrame()
+}
+
+
+def get_data() -> pd.DataFrame:
+
+    try:
+
+        mtime = RISK_REPORT_PATH.stat().st_mtime
+
+    except OSError:
+
+        return pd.DataFrame()
+
+    with _data_lock:
+
+        if _data_cache["mtime"] != mtime:
+
+            try:
+
+                _data_cache["df"] = pd.read_csv(
+                    RISK_REPORT_PATH
+                )
+
+                _data_cache["mtime"] = mtime
+
+            except Exception as error:
+
+                print(
+                    f"Dataset loading error: {error}"
+                )
+
+                return pd.DataFrame()
+
+        return _data_cache["df"]
+
+
+def require_data() -> pd.DataFrame:
+
+    df = get_data()
+
+    if df.empty:
+
+        raise HTTPException(
+            status_code=503,
+            detail="Transaction dataset is not loaded."
+        )
+
+    return df
+
+
+def to_records(df: pd.DataFrame) -> list:
+
+    if df.empty:
+
+        return []
+
+    clean = df.astype(object).where(
+        pd.notnull(df),
+        None
     )
 
-    transactions_df = pd.read_csv(
-        RISK_REPORT_PATH
+    return clean.to_dict(
+        orient="records"
     )
-
-    DATA_LOADED = True
-
-except Exception as error:
-
-    print(
-        f"Dataset loading error: {error}"
-    )
-
-    transactions_df = pd.DataFrame()
-
-    DATA_LOADED = False
 
 
 # ============================================================
@@ -122,7 +199,10 @@ except Exception as error:
 
 class TransactionRequest(BaseModel):
 
-    amount: Optional[float] = None
+    amount: Optional[float] = Field(
+        default=None,
+        ge=0
+    )
 
     country: Optional[str] = None
 
@@ -130,7 +210,18 @@ class TransactionRequest(BaseModel):
 
     channel: Optional[str] = None
 
-    hour: Optional[int] = None
+    hour: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=23
+    )
+
+    timestamp: Optional[str] = None
+
+    num_items: Optional[int] = Field(
+        default=None,
+        ge=1
+    )
 
     is_night: Optional[int] = None
 
@@ -188,21 +279,15 @@ def generate_reasons(
 
     reasons = []
 
-    # --------------------------------------------------------
-    # Amount
-    # --------------------------------------------------------
+    amount = transaction.get("amount")
 
-    if transaction.get("amount") is not None:
+    if amount is not None and amount >= 5000:
 
-        if transaction["amount"] >= 5000:
+        reasons.append(
+            "High transaction amount"
+        )
 
-            reasons.append(
-                "High transaction amount"
-            )
-
-    # --------------------------------------------------------
-    # Night
-    # --------------------------------------------------------
+    hour = transaction.get("hour")
 
     if transaction.get("is_night") == 1:
 
@@ -210,19 +295,11 @@ def generate_reasons(
             "Transaction occurred during night hours"
         )
 
-    elif transaction.get("hour") is not None:
+    elif hour is not None and (hour < 6 or hour >= 23):
 
-        hour = transaction["hour"]
-
-        if hour < 6 or hour >= 23:
-
-            reasons.append(
-                "Transaction occurred during unusual hours"
-            )
-
-    # --------------------------------------------------------
-    # Weekend
-    # --------------------------------------------------------
+        reasons.append(
+            "Transaction occurred during unusual hours"
+        )
 
     if transaction.get("is_weekend") == 1:
 
@@ -230,57 +307,31 @@ def generate_reasons(
             "Transaction occurred on weekend"
         )
 
-    # --------------------------------------------------------
-    # Coupon
-    # --------------------------------------------------------
-
     if transaction.get("coupon_applied") == 1:
 
         reasons.append(
             "Coupon was applied"
         )
 
-    # --------------------------------------------------------
-    # Device
-    # --------------------------------------------------------
+    device = str(
+        transaction.get("device") or ""
+    ).lower()
 
-    if transaction.get("device"):
+    if device in ("unknown", "other"):
 
-        device = str(
-            transaction["device"]
-        ).lower()
+        reasons.append(
+            "Unusual device type"
+        )
 
-        if device in [
-            "unknown",
-            "other"
-        ]:
+    channel = str(
+        transaction.get("channel") or ""
+    ).lower()
 
-            reasons.append(
-                "Unusual device type"
-            )
+    if channel in ("unknown", "other"):
 
-    # --------------------------------------------------------
-    # Channel
-    # --------------------------------------------------------
-
-    if transaction.get("channel"):
-
-        channel = str(
-            transaction["channel"]
-        ).lower()
-
-        if channel in [
-            "unknown",
-            "other"
-        ]:
-
-            reasons.append(
-                "Unusual transaction channel"
-            )
-
-    # --------------------------------------------------------
-    # ML result
-    # --------------------------------------------------------
+        reasons.append(
+            "Unusual transaction channel"
+        )
 
     if risk_score >= 70:
 
@@ -294,10 +345,6 @@ def generate_reasons(
             "ML model estimates moderate fraud probability"
         )
 
-    # --------------------------------------------------------
-    # Default
-    # --------------------------------------------------------
-
     if not reasons:
 
         reasons.append(
@@ -308,21 +355,110 @@ def generate_reasons(
 
 
 # ============================================================
+# FILTERING HELPERS
+# ============================================================
+
+def filter_transactions(
+    df: pd.DataFrame,
+    risk_level: Optional[str] = None,
+    recommendation: Optional[str] = None,
+    search: Optional[str] = None
+) -> pd.DataFrame:
+
+    if risk_level:
+
+        level = risk_level.upper()
+
+        if level not in RISK_LEVELS:
+
+            raise HTTPException(
+                status_code=400,
+                detail=f"risk_level must be one of {', '.join(RISK_LEVELS)}."
+            )
+
+        if "risk_level" in df.columns:
+
+            df = df[df["risk_level"] == level]
+
+    if recommendation:
+
+        if "recommendation" not in df.columns:
+
+            raise HTTPException(
+                status_code=400,
+                detail="recommendation is not available in the dataset."
+            )
+
+        df = df[
+            df["recommendation"]
+            == recommendation.upper()
+        ]
+
+    if search and search.strip():
+
+        needle = search.strip().lower()
+
+        columns = [
+            column
+            for column in (
+                "transaction_id",
+                "user_id",
+                "country",
+                "device",
+                "channel",
+                "risk_level",
+                "risk_reasons"
+            )
+            if column in df.columns
+        ]
+
+        mask = pd.Series(False, index=df.index)
+
+        for column in columns:
+
+            mask = mask | (
+                df[column]
+                .astype(str)
+                .str.lower()
+                .str.contains(needle, regex=False, na=False)
+            )
+
+        df = df[mask]
+
+    return df
+
+
+def sort_transactions(
+    df: pd.DataFrame,
+    sort: str,
+    order: str
+) -> pd.DataFrame:
+
+    if sort not in SORT_COLUMNS or sort not in df.columns:
+
+        return df
+
+    return df.sort_values(
+        sort,
+        ascending=order.lower() == "asc",
+        kind="stable"
+    )
+
+
+# ============================================================
 # HEALTH ENDPOINT
 # ============================================================
 
-@app.get(
-    "/health"
-)
+@app.get("/health")
 def health_check():
 
     return {
 
         "status": "healthy",
 
-        "model_loaded": MODEL_LOADED,
+        "model_loaded": model is not None,
 
-        "data_loaded": DATA_LOADED,
+        "data_loaded": not get_data().empty,
 
         "service": "RiskShield AI"
 
@@ -356,191 +492,342 @@ def root():
 # SUMMARY ENDPOINT
 # ============================================================
 
-@app.get(
-    "/summary"
-)
+@app.get("/summary")
 def get_summary():
 
-    if transactions_df.empty:
-
-        raise HTTPException(
-            status_code=500,
-            detail="Transaction dataset is not loaded."
-        )
-
-    total = len(
-        transactions_df
-    )
+    df = require_data()
 
     summary = {
-
-        "total_transactions": total
-
+        "total_transactions": len(df)
     }
 
-    # --------------------------------------------------------
-    # Risk distribution
-    # --------------------------------------------------------
+    if "risk_level" in df.columns:
 
-    if "risk_level" in transactions_df.columns:
-
-        risk_counts = (
-            transactions_df[
-                "risk_level"
-            ]
+        summary["risk_distribution"] = (
+            df["risk_level"]
             .value_counts()
             .to_dict()
         )
 
-        summary[
-            "risk_distribution"
-        ] = risk_counts
+        summary["high_risk_transactions"] = int(
+            (df["risk_level"] == "HIGH").sum()
+        )
 
-    # --------------------------------------------------------
-    # Recommendations
-    # --------------------------------------------------------
+    if "recommendation" in df.columns:
 
-    if "recommendation" in transactions_df.columns:
-
-        recommendations = (
-            transactions_df[
-                "recommendation"
-            ]
+        summary["recommendations"] = (
+            df["recommendation"]
             .value_counts()
             .to_dict()
         )
 
-        summary[
-            "recommendations"
-        ] = recommendations
+    if "risk_score" in df.columns:
 
-    # --------------------------------------------------------
-    # Average risk
-    # --------------------------------------------------------
-
-    if "risk_score" in transactions_df.columns:
-
-        summary[
-            "average_risk_score"
-        ] = round(
-            float(
-                transactions_df[
-                    "risk_score"
-                ].mean()
-            ),
+        summary["average_risk_score"] = round(
+            float(df["risk_score"].mean()),
             2
         )
 
-    # --------------------------------------------------------
-    # High-risk count
-    # --------------------------------------------------------
+    if "amount" in df.columns:
 
-    if "risk_level" in transactions_df.columns:
-
-        summary[
-            "high_risk_transactions"
-        ] = int(
-            (
-                transactions_df[
-                    "risk_level"
-                ] == "HIGH"
-            ).sum()
+        summary["total_amount"] = round(
+            float(df["amount"].sum()),
+            2
         )
+
+        summary["average_amount"] = round(
+            float(df["amount"].mean()),
+            2
+        )
+
+    if "is_fraud" in df.columns:
+
+        fraud_count = int(df["is_fraud"].sum())
+
+        summary["fraud_transactions"] = fraud_count
+
+        summary["fraud_rate"] = round(
+            fraud_count / len(df) * 100,
+            2
+        )
+
+    # Daily trend (last 30 days present in the dataset)
+    if "timestamp" in df.columns and "risk_level" in df.columns:
+
+        dates = pd.to_datetime(
+            df["timestamp"],
+            errors="coerce"
+        ).dt.date
+
+        trend_df = df.assign(_date=dates).dropna(
+            subset=["_date"]
+        )
+
+        if not trend_df.empty:
+
+            grouped = trend_df.groupby("_date").agg(
+                transactions=("risk_level", "size"),
+                high_risk=(
+                    "risk_level",
+                    lambda values: int((values == "HIGH").sum())
+                )
+            )
+
+            grouped = grouped.sort_index().tail(30)
+
+            summary["trend"] = [
+                {
+                    "date": str(date),
+                    "transactions": int(row["transactions"]),
+                    "high_risk": int(row["high_risk"])
+                }
+                for date, row in grouped.iterrows()
+            ]
+
+            summary["date_range"] = {
+                "start": str(trend_df["_date"].min()),
+                "end": str(trend_df["_date"].max())
+            }
 
     return summary
 
 
 # ============================================================
-# TRANSACTION LIST
+# ANALYTICS ENDPOINT
 # ============================================================
 
-@app.get(
-    "/transactions"
-)
+def group_breakdown(
+    df: pd.DataFrame,
+    column: str
+) -> list:
+
+    if column not in df.columns:
+
+        return []
+
+    rows = []
+
+    for value, group in df.groupby(
+        column,
+        dropna=False
+    ):
+
+        row = {
+            "name": str(value),
+            "transactions": int(len(group))
+        }
+
+        if "risk_level" in group.columns:
+
+            row["high_risk"] = int(
+                (group["risk_level"] == "HIGH").sum()
+            )
+
+        if "risk_score" in group.columns:
+
+            row["average_risk_score"] = round(
+                float(group["risk_score"].mean()),
+                2
+            )
+
+        if "is_fraud" in group.columns:
+
+            row["fraud_rate"] = round(
+                float(group["is_fraud"].mean()) * 100,
+                2
+            )
+
+        rows.append(row)
+
+    return sorted(
+        rows,
+        key=lambda item: item["transactions"],
+        reverse=True
+    )
+
+
+@app.get("/analytics")
+def get_analytics():
+
+    df = require_data()
+
+    analytics = {
+
+        "by_channel": group_breakdown(df, "channel"),
+
+        "by_device": group_breakdown(df, "device"),
+
+        "by_country": group_breakdown(df, "country")
+
+    }
+
+    if "risk_score" in df.columns:
+
+        bins = list(range(0, 101, 10))
+
+        buckets = pd.cut(
+            df["risk_score"].clip(0, 100),
+            bins=bins,
+            include_lowest=True
+        ).value_counts().sort_index()
+
+        analytics["risk_histogram"] = [
+            {
+                "range": f"{int(interval.left)}-{int(interval.right)}",
+                "transactions": int(count)
+            }
+            for interval, count in buckets.items()
+        ]
+
+    return analytics
+
+
+# ============================================================
+# METADATA (filter options + freshness)
+# ============================================================
+
+@app.get("/meta")
+def get_meta():
+
+    df = require_data()
+
+    def unique_values(column):
+
+        if column not in df.columns:
+
+            return []
+
+        return sorted(
+            str(value)
+            for value in df[column].dropna().unique()
+        )
+
+    meta = {
+        "risk_levels": list(RISK_LEVELS),
+        "recommendations": unique_values("recommendation"),
+        "channels": unique_values("channel"),
+        "devices": unique_values("device"),
+        "countries": unique_values("country"),
+        "models": {
+            "available": model is not None
+        }
+    }
+
+    try:
+
+        meta["updated_at"] = pd.Timestamp(
+            RISK_REPORT_PATH.stat().st_mtime,
+            unit="s"
+        ).isoformat()
+
+    except OSError:
+
+        meta["updated_at"] = None
+
+    return meta
+
+
+# ============================================================
+# TRANSACTION LIST (filtered + paginated)
+# ============================================================
+
+@app.get("/transactions")
 def get_transactions(
 
     limit: int = Query(
         default=20,
         ge=1,
-        le=500
+        le=200
     ),
 
-    risk_level: Optional[str] = None
+    offset: int = Query(
+        default=0,
+        ge=0
+    ),
+
+    risk_level: Optional[str] = None,
+
+    recommendation: Optional[str] = None,
+
+    search: Optional[str] = None,
+
+    sort: str = Query(
+        default="risk_score",
+        description="One of: risk_score, amount, timestamp, transaction_id"
+    ),
+
+    order: str = Query(
+        default="desc",
+        pattern="^(asc|desc)$"
+    )
 
 ):
 
-    if transactions_df.empty:
+    df = require_data()
 
-        raise HTTPException(
-            status_code=500,
-            detail="Transaction dataset is not loaded."
-        )
-
-    df = transactions_df.copy()
-
-    # --------------------------------------------------------
-    # Filter by risk
-    # --------------------------------------------------------
-
-    if risk_level:
-
-        risk_level = risk_level.upper()
-
-        if "risk_level" in df.columns:
-
-            df = df[
-                df[
-                    "risk_level"
-                ] == risk_level
-            ]
-
-    # --------------------------------------------------------
-    # Sort high risk first
-    # --------------------------------------------------------
-
-    if "risk_score" in df.columns:
-
-        df = df.sort_values(
-            "risk_score",
-            ascending=False
-        )
-
-    # --------------------------------------------------------
-    # Limit records
-    # --------------------------------------------------------
-
-    df = df.head(
-        limit
+    df = filter_transactions(
+        df,
+        risk_level=risk_level,
+        recommendation=recommendation,
+        search=search
     )
 
-    # --------------------------------------------------------
-    # Convert NaN values
-    # --------------------------------------------------------
+    total = len(df)
 
-    df = df.where(
-        pd.notnull(df),
-        None
-    )
+    df = sort_transactions(df, sort, order)
+
+    page = df.iloc[offset:offset + limit]
 
     return {
 
-        "count": len(df),
+        "total": total,
 
-        "transactions":
-            df.to_dict(
-                orient="records"
-            )
+        "count": len(page),
+
+        "offset": offset,
+
+        "limit": limit,
+
+        "transactions": to_records(page)
 
     }
+
+
+# ============================================================
+# SINGLE TRANSACTION
+# ============================================================
+
+@app.get("/transactions/{transaction_id}")
+def get_transaction(transaction_id: str):
+
+    df = require_data()
+
+    if "transaction_id" not in df.columns:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Transaction IDs are not available in the dataset."
+        )
+
+    match = df[
+        df["transaction_id"].astype(str) == transaction_id
+    ]
+
+    if match.empty:
+
+        raise HTTPException(
+            status_code=404,
+            detail=f"Transaction {transaction_id} was not found."
+        )
+
+    return to_records(match)[0]
 
 
 # ============================================================
 # HIGH RISK TRANSACTIONS
 # ============================================================
 
-@app.get(
-    "/high-risk"
-)
+@app.get("/high-risk")
 def get_high_risk(
 
     limit: int = Query(
@@ -551,50 +838,28 @@ def get_high_risk(
 
 ):
 
-    if transactions_df.empty:
+    df = require_data()
+
+    if "risk_level" not in df.columns:
 
         raise HTTPException(
-            status_code=500,
-            detail="Transaction dataset is not loaded."
-        )
-
-    if "risk_level" not in transactions_df.columns:
-
-        raise HTTPException(
-            status_code=500,
+            status_code=503,
             detail="Risk level column not found."
         )
 
-    df = transactions_df[
-        transactions_df[
-            "risk_level"
-        ] == "HIGH"
-    ]
+    df = df[df["risk_level"] == "HIGH"]
 
-    if "risk_score" in df.columns:
-
-        df = df.sort_values(
-            "risk_score",
-            ascending=False
-        )
-
-    df = df.head(
-        limit
-    )
-
-    df = df.where(
-        pd.notnull(df),
-        None
-    )
+    df = sort_transactions(
+        df,
+        "risk_score",
+        "desc"
+    ).head(limit)
 
     return {
 
         "count": len(df),
 
-        "transactions":
-            df.to_dict(
-                orient="records"
-            )
+        "transactions": to_records(df)
 
     }
 
@@ -603,9 +868,79 @@ def get_high_risk(
 # SINGLE TRANSACTION PREDICTION
 # ============================================================
 
-@app.post(
-    "/predict"
-)
+def build_feature_frame(
+    transaction: dict
+) -> pd.DataFrame:
+
+    values = dict(transaction)
+
+    hour = values.pop("hour", None)
+
+    timestamp = values.pop("timestamp", None)
+
+    parsed = pd.to_datetime(
+        timestamp,
+        errors="coerce"
+    ) if timestamp else None
+
+    has_timestamp = parsed is not None and not pd.isna(parsed)
+
+    if hour is None:
+
+        hour = int(parsed.hour) if has_timestamp else 12
+
+    values.setdefault("amount", 0.0)
+    values.setdefault("num_items", 1)
+    values.setdefault("coupon_applied", 0)
+    values.setdefault("country", "Unknown")
+    values.setdefault("device", "Unknown")
+    values.setdefault("channel", "Unknown")
+
+    values["transaction_hour"] = hour
+    values.setdefault(
+        "transaction_day",
+        int(parsed.day) if has_timestamp else 1
+    )
+    values.setdefault(
+        "transaction_month",
+        int(parsed.month) if has_timestamp else 1
+    )
+
+    day_of_week = (
+        int(parsed.dayofweek)
+        if has_timestamp
+        else 2
+    )
+
+    values["transaction_dayofweek"] = day_of_week
+    values.setdefault("is_weekend", int(day_of_week >= 5))
+    values.setdefault(
+        "is_night",
+        int(hour < 6 or hour >= 23)
+    )
+
+    expected = getattr(
+        model,
+        "feature_names_in_",
+        None
+    )
+
+    if expected is not None:
+
+        for column in expected:
+
+            if column not in values:
+
+                values[column] = 0
+
+        return pd.DataFrame(
+            [values]
+        )[list(expected)]
+
+    return pd.DataFrame([values])
+
+
+@app.post("/predict")
 def predict_transaction(
     transaction: TransactionRequest
 ):
@@ -613,60 +948,25 @@ def predict_transaction(
     if model is None:
 
         raise HTTPException(
-            status_code=500,
-            detail="ML model is not loaded."
+            status_code=503,
+            detail=(
+                "ML model is not loaded. Run "
+                "python ml/train.py first."
+            )
         )
 
-    # --------------------------------------------------------
-    # Convert request to dictionary
-    # --------------------------------------------------------
-
-    transaction_dict = (
-        transaction
-        .model_dump(
-            exclude_none=True
-        )
+    transaction_dict = transaction.model_dump(
+        exclude_none=True
     )
 
-    # --------------------------------------------------------
-    # Convert to DataFrame
-    # --------------------------------------------------------
-
-    transaction_df = pd.DataFrame(
-        [transaction_dict]
+    features = build_feature_frame(
+        transaction_dict
     )
-
-    # --------------------------------------------------------
-    # Remove columns that weren't model features
-    # --------------------------------------------------------
-
-    remove_columns = [
-        "is_fraud",
-        "transaction_id",
-        "user_id",
-        "timestamp"
-    ]
-
-    remove_columns = [
-        column
-        for column in remove_columns
-        if column in transaction_df.columns
-    ]
-
-    features = transaction_df.drop(
-        columns=remove_columns
-    )
-
-    # --------------------------------------------------------
-    # Prediction
-    # --------------------------------------------------------
 
     try:
 
-        probability = (
-            model.predict_proba(
-                features
-            )[0][1]
+        probability = float(
+            model.predict_proba(features)[0][1]
         )
 
     except Exception as error:
@@ -675,46 +975,37 @@ def predict_transaction(
             status_code=400,
             detail=(
                 "Prediction failed. "
-                f"Make sure the transaction contains "
-                f"the required model features. "
                 f"Error: {error}"
             )
         )
 
-    # --------------------------------------------------------
-    # Risk score
-    # --------------------------------------------------------
+    risk_score = round(probability * 100, 2)
 
-    risk_score = round(
-        float(
-            probability * 100
-        ),
-        2
-    )
+    risk_level = get_risk_level(risk_score)
 
-    risk_level = get_risk_level(
-        risk_score
-    )
+    recommendation = get_recommendation(risk_level)
 
-    recommendation = get_recommendation(
-        risk_level
-    )
+    # Normalise hour for the explanation engine
+    explanation_input = dict(transaction_dict)
+
+    if "hour" not in explanation_input and "timestamp" in explanation_input:
+
+        parsed = pd.to_datetime(
+            explanation_input["timestamp"],
+            errors="coerce"
+        )
+
+        if not pd.isna(parsed):
+            explanation_input["hour"] = int(parsed.hour)
 
     reasons = generate_reasons(
-        transaction_dict,
+        explanation_input,
         risk_score
     )
-
-    # --------------------------------------------------------
-    # Response
-    # --------------------------------------------------------
 
     return {
 
-        "fraud_probability": round(
-            float(probability),
-            4
-        ),
+        "fraud_probability": round(probability, 4),
 
         "risk_score": risk_score,
 
